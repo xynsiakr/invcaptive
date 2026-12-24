@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "xyz.xynsia"
-version = "1.1.3"
+version = "1.1.4"
 
 repositories {
     mavenCentral()
@@ -24,7 +24,7 @@ kotlin {
 
 
 tasks.jar {
-    archiveFileName.set("InvCaptive-1.1.3-kotlin.jar")
+    archiveFileName.set("InvCaptive-1.1.4-kotlin.jar")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
 }

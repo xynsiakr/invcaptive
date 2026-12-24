@@ -24,6 +24,7 @@ import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.inventory.InventoryClickEvent
 import org.bukkit.event.inventory.InventoryCloseEvent
 import org.bukkit.event.inventory.InventoryDragEvent
+import org.bukkit.event.inventory.ClickType
 import org.bukkit.event.player.PlayerDropItemEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerJoinEvent
@@ -197,9 +198,14 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     fun onInventoryClick(event: InventoryClickEvent) {
         val player = event.whoClicked as? Player ?: return
         var invalid = isBarrier(event.currentItem) || isBarrier(event.cursor)
+        if (event.click == ClickType.SWAP_OFFHAND && locked(40)) invalid = true
         if (event.clickedInventory == player.inventory && locked(event.slot)) invalid = true
         if (event.click.isKeyboardClick && locked(event.hotbarButton)) invalid = true
-        if (invalid) { event.isCancelled = true; return }
+        if (invalid) {
+            event.isCancelled = true
+            Bukkit.getScheduler().runTask(this, Runnable { if (player.isOnline) apply(player) })
+            return
+        }
         captureNextTick(player)
     }
 
