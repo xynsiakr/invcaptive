@@ -178,7 +178,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     @EventHandler fun onJoin(event: PlayerJoinEvent) = apply(event.player)
-    @EventHandler fun onRespawn(event: PlayerRespawnEvent) = Bukkit.getScheduler().runTask(this, Runnable { apply(event.player) })
+    @EventHandler fun onRespawn(event: PlayerRespawnEvent) {
+        Bukkit.getScheduler().runTask(this, Runnable { apply(event.player) })
+    }
     @EventHandler fun onQuit(event: PlayerQuitEvent) { capture(event.player); saveInventory() }
     @EventHandler fun onWorldSave(event: WorldSaveEvent) { captureFromOnlinePlayers(); saveInventory() }
 
