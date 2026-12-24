@@ -221,7 +221,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
     @EventHandler fun onInteract(event: PlayerInteractEvent) { if (isBarrier(event.item)) event.isCancelled = true }
     @EventHandler fun onSwap(event: PlayerSwapHandItemsEvent) {
-        if (isBarrier(event.mainHandItem) || isBarrier(event.offHandItem)) {
+        // Never allow a hand swap while the off-hand slot is locked. Otherwise
+        // a valid main-hand item can move into the locked slot and be lost on capture.
+        if (locked(40) || isBarrier(event.mainHandItem) || isBarrier(event.offHandItem)) {
             event.isCancelled = true
             Bukkit.getScheduler().runTask(this, Runnable { if (event.player.isOnline) apply(event.player) })
         } else captureNextTick(event.player)
