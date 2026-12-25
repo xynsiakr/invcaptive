@@ -1,5 +1,5 @@
 name: InvCaptive
-version: '1.1.4'
+version: '1.1.5'
 main: xyz.xynsia.invcaptive.InvCaptivePlugin
 api-version: '26.3'
 description: Shared captive inventory that unlocks one slot per discovered block type.

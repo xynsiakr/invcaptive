@@ -5,100 +5,127 @@
  */
 package xyz.xynsia.invcaptive
 
+import io.papermc.paper.event.player.PlayerInventorySlotChangeEvent
+import net.kyori.adventure.text.Component
+import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
-import org.bukkit.ChatColor
 import org.bukkit.Material
-import org.bukkit.World
+import org.bukkit.NamespacedKey
+import org.bukkit.Sound
 import org.bukkit.command.Command
 import org.bukkit.command.CommandSender
 import org.bukkit.configuration.file.YamlConfiguration
-import org.bukkit.entity.Firework
+import org.bukkit.enchantments.Enchantment
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
 import org.bukkit.event.block.BlockBreakEvent
+import org.bukkit.event.block.BlockPlaceEvent
+import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.event.entity.EntityPickupItemEvent
+import org.bukkit.event.entity.EntityShootBowEvent
 import org.bukkit.event.entity.ItemSpawnEvent
 import org.bukkit.event.entity.PlayerDeathEvent
-import org.bukkit.event.inventory.InventoryClickEvent
-import org.bukkit.event.inventory.InventoryCloseEvent
-import org.bukkit.event.inventory.InventoryDragEvent
-import org.bukkit.event.inventory.ClickType
-import org.bukkit.event.player.PlayerDropItemEvent
-import org.bukkit.event.player.PlayerInteractEvent
-import org.bukkit.event.player.PlayerJoinEvent
-import org.bukkit.event.player.PlayerQuitEvent
-import org.bukkit.event.player.PlayerRespawnEvent
-import org.bukkit.event.player.PlayerSwapHandItemsEvent
+import org.bukkit.event.inventory.*
+import org.bukkit.event.player.*
 import org.bukkit.event.world.WorldSaveEvent
+import org.bukkit.inventory.EquipmentSlot
 import org.bukkit.inventory.ItemStack
+import org.bukkit.persistence.PersistentDataType
 import org.bukkit.plugin.java.JavaPlugin
 import java.io.File
-import java.io.PrintWriter
-import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Collections
 import java.util.EnumMap
 import java.util.Random
+import java.util.UUID
 
-class InvCaptivePlugin : JavaPlugin(), Listener {
+open class InvCaptivePlugin : JavaPlugin(), Listener {
     companion object { private const val TOTAL_SLOTS = 41 }
 
-    private val shared = arrayOfNulls<ItemStack>(TOTAL_SLOTS)
-    private val unlocked = BooleanArray(TOTAL_SLOTS)
+    private val state = InventorySync(TOTAL_SLOTS)
+    private val shared get() = state.items
+    private val unlocked get() = state.unlocked
     private val releaseSlots = EnumMap<Material, Int>(Material::class.java)
+    private val discoveries = linkedMapOf<Material, String>()
+    private val dead = mutableSetOf<UUID>()
+    private lateinit var lockKey: NamespacedKey
+    private var stateLoaded = false
     private var seed = 0L
+    private var synchronizing = false
+    private var syncQueued = false
+    private var lastConflictWarning = 0L
 
     override fun onEnable() {
         dataFolder.mkdirs()
+        lockKey = NamespacedKey(this, "locked_slot")
         loadSeed()
         buildReleaseMap()
         loadInventory()
+        stateLoaded = true
         server.pluginManager.registerEvents(this, this)
         Bukkit.getOnlinePlayers().forEach(::apply)
+        // Covers commands, item components, armor wear, repair and changes made by other plugins.
+        Bukkit.getScheduler().runTaskTimer(this, Runnable { synchronize() }, 1L, 1L)
+        Bukkit.getScheduler().runTaskTimer(this, Runnable { synchronize(); saveInventory() }, 100L, 100L)
     }
 
     override fun onDisable() {
-        captureFromOnlinePlayers()
+        if (!stateLoaded) return
+        synchronize()
         saveInventory()
     }
 
     private fun loadSeed() {
         val config = YamlConfiguration()
         val file = File(dataFolder, "config.yml")
-        try { if (file.exists()) config.load(file) }
-        catch (ex: Exception) { logger.warning("Could not load config.yml: ${ex.message}") }
+        if (file.exists()) config.load(file) // Fail safely rather than overwrite corrupt state.
         if (config.contains("seed")) { seed = config.getLong("seed"); return }
         seed = Random().nextLong()
         config["seed"] = seed
-        try { config.save(file) }
-        catch (ex: Exception) { logger.warning("Could not save config.yml: ${ex.message}") }
+        config.save(file)
     }
 
     private fun buildReleaseMap() {
-        val blocks = Material.values().filter { it.isBlock && !it.isAir }.toMutableList()
+        val blocks = Material.values().filter { !it.isLegacy && it.isBlock && !it.isAir }.toMutableList()
         Collections.shuffle(blocks, Random(seed))
         releaseSlots.clear()
-        for (slot in 0 until minOf(TOTAL_SLOTS, blocks.size)) releaseSlots[blocks[slot]] = slot
-        saveMapping()
-    }
-
-    private fun saveMapping() {
-        val bySlot = arrayOfNulls<Material>(TOTAL_SLOTS)
-        releaseSlots.forEach { (material, slot) -> if (slot < TOTAL_SLOTS) bySlot[slot] = material }
-        try {
-            PrintWriter(File(dataFolder, "mapping.json"), StandardCharsets.UTF_8).use { out ->
-                out.println("{\"seed\":$seed,\"slots\":[")
-                for (slot in 0 until TOTAL_SLOTS) {
-                    if (slot > 0) out.println(",")
-                    out.print("{\"slot\":$slot,\"material\":\"${bySlot[slot]?.name ?: ""}\"}")
+        val occupied = mutableSetOf<Int>()
+        val mappingFile = File(dataFolder, "mapping.json")
+        if (mappingFile.exists()) {
+            // JSON is valid YAML. Reuse the old mapping rather than reshuffling
+            // existing progress when the Material enum changes between versions.
+            val saved = YamlConfiguration()
+            saved.load(mappingFile)
+            if (saved.getLong("seed") == seed) {
+                for (entry in saved.getMapList("slots")) {
+                    val slot = (entry["slot"] as? Number)?.toInt() ?: continue
+                    val name = entry["material"] as? String ?: continue
+                    val material = Material.getMaterial(name.removePrefix("LEGACY_")) ?: continue
+                    if (slot !in 0 until TOTAL_SLOTS || slot in occupied || material in releaseSlots ||
+                        material.isLegacy || !material.isBlock || material.isAir) continue
+                    releaseSlots[material] = slot
+                    occupied.add(slot)
                 }
-                out.println("]}")
             }
-        } catch (ex: Exception) { logger.warning("Could not save mapping.json: ${ex.message}") }
+        }
+        val remaining = blocks.filterNot { it in releaseSlots }.iterator()
+        for (slot in 0 until TOTAL_SLOTS) {
+            if (slot !in occupied && remaining.hasNext()) releaseSlots[remaining.next()] = slot
+        }
+        val bySlot = arrayOfNulls<Material>(TOTAL_SLOTS)
+        releaseSlots.forEach { (material, slot) -> bySlot[slot] = material }
+        File(dataFolder, "mapping.json").writeText(
+            "{\"seed\":$seed,\"slots\":[" + (0 until TOTAL_SLOTS).joinToString(",") {
+                "{\"slot\":$it,\"material\":\"${bySlot[it]?.name ?: ""}\"}"
+            } + "]}"
+        )
     }
 
     private fun resetState() {
+        discoveries.clear()
         for (i in 0 until TOTAL_SLOTS) { unlocked[i] = false; shared[i] = barrier() }
         unlocked[0] = true
         shared[0] = null
@@ -108,158 +135,370 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         resetState()
         val file = File(dataFolder, "inventory.yml")
         if (!file.exists()) return
-        val yaml = YamlConfiguration.loadConfiguration(file)
+        val yaml = YamlConfiguration()
+        yaml.load(file)
         val savedUnlocked = yaml.getBooleanList("unlocked")
         val savedSlots = yaml.getList("slots")
         for (i in 0 until TOTAL_SLOTS) {
             if (i < savedUnlocked.size) unlocked[i] = savedUnlocked[i]
-            val saved = savedSlots?.getOrNull(i)
-            if (saved is ItemStack && !(unlocked[i] && isBarrier(saved))) shared[i] = saved.clone()
-            else if (unlocked[i]) shared[i] = null
+            val saved = savedSlots?.getOrNull(i) as? ItemStack
+            // Migrate the old untagged, tooltip-hidden lock placeholders.
+            val legacyLock = saved?.type == Material.BARRIER && saved.itemMeta.isHideTooltip
+            shared[i] = if (!unlocked[i]) barrier() else if (legacyLock || isBarrier(saved)) null else InventorySync.clean(saved)
         }
-        for (i in 0 until TOTAL_SLOTS) if (!unlocked[i]) shared[i] = barrier()
     }
 
     private fun saveInventory() {
         val yaml = YamlConfiguration()
         yaml["unlocked"] = unlocked.toList()
-        yaml["slots"] = (0 until TOTAL_SLOTS).map { shared[it]?.clone() }
-        try { yaml.save(File(dataFolder, "inventory.yml")) }
-        catch (ex: Exception) { logger.warning("Could not save inventory.yml: ${ex.message}") }
+        yaml["slots"] = shared.map { InventorySync.clean(it) }
+        val target = File(dataFolder, "inventory.yml").toPath()
+        val temporary = File(dataFolder, "inventory.yml.tmp").toPath()
+        try {
+            yaml.save(temporary.toFile())
+            try { Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
+            catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (ex: Exception) { logger.severe("Could not save inventory.yml: ${ex.message}") }
     }
 
     private fun barrier(): ItemStack = ItemStack(Material.BARRIER).also {
-        it.itemMeta = it.itemMeta.apply { isHideTooltip = true }
-    }
-
-    private fun isBarrier(item: ItemStack?): Boolean = item?.type == Material.BARRIER
-    private fun locked(slot: Int): Boolean = slot in 0 until TOTAL_SLOTS && !unlocked[slot]
-    private fun cloneOrNull(item: ItemStack?): ItemStack? = item?.clone()
-    private fun unlockToken(): ItemStack = ItemStack(Material.GOLDEN_APPLE)
-
-    private fun apply(player: Player) {
-        val inventory = player.inventory
-        inventory.storageContents = Array(36) { cloneOrNull(shared[it]) }
-        inventory.armorContents = Array(4) { cloneOrNull(shared[36 + it]) }
-        inventory.setItemInOffHand(cloneOrNull(shared[40]))
-        player.updateInventory()
-    }
-
-    private fun getPlayerSlot(player: Player, slot: Int): ItemStack? = when {
-        slot < 36 -> player.inventory.storageContents[slot]
-        slot < 40 -> player.inventory.armorContents[slot - 36]
-        else -> player.inventory.itemInOffHand
-    }
-
-    private fun capture(player: Player) {
-        for (i in 0 until TOTAL_SLOTS) if (unlocked[i]) {
-            val item = getPlayerSlot(player, i)
-            shared[i] = if (isBarrier(item)) null else cloneOrNull(item)
+        it.itemMeta = it.itemMeta.apply {
+            isHideTooltip = true
+            persistentDataContainer.set(lockKey, PersistentDataType.BYTE, 1.toByte())
         }
-        Bukkit.getOnlinePlayers().forEach(::apply)
     }
 
-    private fun captureFromOnlinePlayers() = Bukkit.getOnlinePlayers().forEach(::capture)
-    private fun captureNextTick(player: Player) = Bukkit.getScheduler().runTask(this, Runnable {
-        if (player.isOnline) capture(player)
-    })
+    private fun isBarrier(item: ItemStack?): Boolean = item?.type == Material.BARRIER &&
+        item.itemMeta.persistentDataContainer.has(lockKey, PersistentDataType.BYTE)
+    private fun locked(slot: Int): Boolean = slot in 0 until TOTAL_SLOTS && !unlocked[slot]
+    private fun eligible(player: Player): Boolean = player.isOnline && !player.isDead && player.uniqueId !in dead
+    private fun snapshot(player: Player): Array<ItemStack?> = Array(TOTAL_SLOTS) { InventorySync.clean(player.inventory.getItem(it)) }
 
-    private fun release(material: Material): Boolean {
-        val slot = releaseSlots[material] ?: return false
-        if (!locked(slot)) return false
-        unlocked[slot] = true
-        shared[slot] = unlockToken()
-        return true
+    /** Write only changed slots: rewriting the active hand each tick interrupts eating/bows. */
+    private fun apply(player: Player) {
+        for (slot in 0 until TOTAL_SLOTS) {
+            if (InventorySync.clean(player.inventory.getItem(slot)) != shared[slot]) {
+                player.inventory.setItem(slot, InventorySync.clean(shared[slot]))
+            }
+        }
+        state.delivered(player.uniqueId, snapshot(player))
     }
 
-    private fun broadcastUnlock(player: Player, material: Material) {
-        val name = material.translationKey.replace("block.minecraft.", "")
-        Bukkit.broadcastMessage("${ChatColor.GOLD}${player.name} unlocked $name!")
-        Bukkit.getOnlinePlayers().forEach { online -> online.world.spawn(online.location, Firework::class.java) }
+    private fun captureOnly(exclude: UUID? = null, include: Player? = null) {
+        val observed = linkedMapOf<UUID, Array<ItemStack?>>()
+        for (player in Bukkit.getOnlinePlayers()) {
+            if (player.uniqueId != exclude && (eligible(player) || player == include)) observed[player.uniqueId] = snapshot(player)
+        }
+        val conflicts = state.capture(observed)
+        preserveOverflow()
+        if (conflicts > 0 && System.currentTimeMillis() - lastConflictWarning > 5000) {
+            lastConflictWarning = System.currentTimeMillis()
+            logger.warning("Rejected $conflicts conflicting shared-slot edits; check plugins that write inventories directly.")
+        }
     }
 
-    @EventHandler fun onJoin(event: PlayerJoinEvent) = apply(event.player)
+    private fun preserveOverflow() {
+        for ((owner, item) in state.drainOverflow()) {
+            val remaining = state.insert(item) ?: continue
+            val player = Bukkit.getPlayer(owner) ?: Bukkit.getOnlinePlayers().firstOrNull()
+            if (player != null) player.world.dropItemNaturally(player.location, remaining)
+            else error("Cannot deliver shared inventory overflow without an online owner")
+        }
+    }
+
+    private fun synchronize() {
+        if (synchronizing) return
+        synchronizing = true
+        try {
+            captureOnly()
+            val pending = discoveries.toMap()
+            discoveries.clear()
+            for ((material, playerName) in pending) {
+                val slot = releaseSlots[material] ?: continue
+                if (!locked(slot)) continue
+                unlocked[slot] = true
+                shared[slot] = ItemStack(Material.GOLDEN_APPLE)
+                Bukkit.broadcast(Component.text("$playerName unlocked ", NamedTextColor.GOLD).append(Component.translatable(material.translationKey())))
+                Bukkit.getOnlinePlayers().forEach { it.playSound(it.location, Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f) }
+            }
+            Bukkit.getOnlinePlayers().filter(::eligible).forEach(::apply)
+            if (pending.isNotEmpty()) saveInventory()
+        } finally { synchronizing = false }
+    }
+
+    private fun syncNextTick() {
+        if (syncQueued) return
+        syncQueued = true
+        Bukkit.getScheduler().runTask(this, Runnable {
+            syncQueued = false
+            synchronize() // No captured player/old snapshot: safe after death, reset and reconnect.
+        })
+    }
+
+    /**
+     * Read pending edits before a vanilla transaction, but NEVER write inventory slots
+     * inside a click/use event. A stale transaction is cancelled and refreshed next tick.
+     * This prevents two players extracting/using the last shared item before propagation.
+     */
+    private fun ready(player: Player, slots: Iterable<Int> = 0 until TOTAL_SLOTS): Boolean {
+        if (!eligible(player)) return false
+        captureOnly()
+        syncNextTick()
+        return slots.all { InventorySync.clean(player.inventory.getItem(it)) == shared[it] }
+    }
+
+    private fun handSlot(player: Player, hand: EquipmentSlot?): Int =
+        if (hand == EquipmentSlot.OFF_HAND) 40 else player.inventory.heldItemSlot
+
+    @EventHandler fun onJoin(event: PlayerJoinEvent) {
+        // New inventories have no baseline and are never imported into the party.
+        synchronize()
+        dead.remove(event.player.uniqueId)
+        apply(event.player)
+    }
+
     @EventHandler fun onRespawn(event: PlayerRespawnEvent) {
-        Bukkit.getScheduler().runTask(this, Runnable { apply(event.player) })
+        val player = event.player
+        state.forget(player.uniqueId)
+        Bukkit.getScheduler().runTask(this, Runnable {
+            if (player.isOnline) { dead.remove(player.uniqueId); synchronize(); apply(player) }
+        })
     }
-    @EventHandler fun onQuit(event: PlayerQuitEvent) { capture(event.player); saveInventory() }
-    @EventHandler fun onWorldSave(event: WorldSaveEvent) { captureFromOnlinePlayers(); saveInventory() }
+
+    @EventHandler fun onQuit(event: PlayerQuitEvent) {
+        captureOnly(include = event.player.takeUnless { it.uniqueId in dead })
+        synchronize()
+        state.forget(event.player.uniqueId)
+        dead.remove(event.player.uniqueId)
+        saveInventory()
+    }
+
+    @EventHandler fun onWorldSave(event: WorldSaveEvent) { synchronize(); saveInventory() }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun guardBreak(event: BlockBreakEvent) {
+        if (!ready(event.player, listOf(event.player.inventory.heldItemSlot))) event.isCancelled = true
+    }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     fun onBlockBreak(event: BlockBreakEvent) {
-        if (release(event.block.type)) {
-            broadcastUnlock(event.player, event.block.type)
-            Bukkit.getOnlinePlayers().forEach(::apply)
-            saveInventory()
-        }
+        if (releaseSlots[event.block.type]?.let(::locked) == true) discoveries.putIfAbsent(event.block.type, event.player.name)
+        syncNextTick()
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onPlace(event: BlockPlaceEvent) {
+        val slot = handSlot(event.player, event.hand)
+        if (locked(slot) || !ready(event.player, listOf(slot))) event.isCancelled = true
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onConsume(event: PlayerItemConsumeEvent) {
+        val slot = handSlot(event.player, event.hand)
+        if (locked(slot) || !ready(event.player, listOf(slot))) event.isCancelled = true
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onDamage(event: PlayerItemDamageEvent) {
+        if (!ready(event.player)) event.isCancelled = true
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onMend(event: PlayerItemMendEvent) {
+        if (!ready(event.player)) event.isCancelled = true
+    }
+
+    @EventHandler fun onBreakItem(event: PlayerItemBreakEvent) { syncNextTick() }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
     fun onInventoryClick(event: InventoryClickEvent) {
         val player = event.whoClicked as? Player ?: return
-        var invalid = isBarrier(event.currentItem) || isBarrier(event.cursor)
-        if (event.click == ClickType.SWAP_OFFHAND && locked(40)) invalid = true
-        if (event.clickedInventory == player.inventory && locked(event.slot)) invalid = true
-        if (event.click.isKeyboardClick && locked(event.hotbarButton)) invalid = true
-        if (invalid) {
-            event.isCancelled = true
-            Bukkit.getScheduler().runTask(this, Runnable { if (player.isOnline) apply(player) })
-            return
+        val invalid = isBarrier(event.currentItem) || isBarrier(event.cursor) ||
+            (event.click == ClickType.SWAP_OFFHAND && locked(40)) ||
+            (event.clickedInventory == player.inventory && locked(event.slot)) ||
+            (event.hotbarButton in 0..8 && locked(event.hotbarButton))
+        if (invalid || !ready(player)) { event.isCancelled = true; syncNextTick() }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onInventoryDrag(event: InventoryDragEvent) {
+        val player = event.whoClicked as? Player ?: return
+        val invalid = isBarrier(event.oldCursor) || event.rawSlots.any {
+            event.view.getInventory(it) == player.inventory && locked(event.view.convertSlot(it))
         }
-        captureNextTick(player)
+        if (invalid || !ready(player)) { event.isCancelled = true; syncNextTick() }
+    }
+
+    @EventHandler fun onClose(event: InventoryCloseEvent) { syncNextTick() }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onPickup(event: EntityPickupItemEvent) {
+        val player = event.entity as? Player ?: return
+        if (isBarrier(event.item.itemStack) || !ready(player)) event.isCancelled = true
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onDrop(event: PlayerDropItemEvent) {
+        if (isBarrier(event.itemDrop.itemStack)) { event.isCancelled = true; syncNextTick(); return }
+        // Q removes the stack BEFORE this event; cancelled drops are restored by vanilla.
+        val player = event.player
+        val previous = state.baseline(player.uniqueId)
+        captureOnly(exclude = player.uniqueId)
+        val current = snapshot(player)
+        val dropped = event.itemDrop.itemStack
+        if (previous != null) {
+            for (slot in 0 until TOTAL_SLOTS) {
+                val before = previous[slot] ?: continue
+                val after = current[slot]
+                if (before.isSimilar(dropped) && (after == null || before.isSimilar(after)) &&
+                    before.amount - (after?.amount ?: 0) == dropped.amount && before != shared[slot]) {
+                    event.isCancelled = true
+                    break
+                }
+            }
+        }
+        syncNextTick()
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
-    fun onInventoryDrag(event: InventoryDragEvent) {
-        val player = event.whoClicked as? Player ?: return
-        if (isBarrier(event.oldCursor)) { event.isCancelled = true; return }
-        for (raw in event.rawSlots) {
-            if (raw < event.view.topInventory.size) continue
-            if (locked(event.view.convertSlot(raw))) { event.isCancelled = true; return }
+    fun onInteract(event: PlayerInteractEvent) {
+        val slot = handSlot(event.player, event.hand)
+        if (isBarrier(event.item) || !ready(event.player, listOf(slot))) {
+            event.setUseItemInHand(org.bukkit.event.Event.Result.DENY)
+            event.setUseInteractedBlock(org.bukkit.event.Event.Result.DENY)
         }
-        captureNextTick(player)
     }
 
-    @EventHandler fun onClose(event: InventoryCloseEvent) { (event.player as? Player)?.let(::captureNextTick) }
-    @EventHandler fun onPickup(event: EntityPickupItemEvent) { (event.entity as? Player)?.let(::captureNextTick) }
-    @EventHandler fun onDrop(event: PlayerDropItemEvent) {
-        if (isBarrier(event.itemDrop.itemStack)) event.isCancelled = true else captureNextTick(event.player)
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onInteractEntity(event: PlayerInteractEntityEvent) {
+        val slot = handSlot(event.player, event.hand)
+        if (locked(slot) || !ready(event.player, listOf(slot))) event.isCancelled = true
     }
-    @EventHandler fun onInteract(event: PlayerInteractEvent) { if (isBarrier(event.item)) event.isCancelled = true }
-    @EventHandler fun onSwap(event: PlayerSwapHandItemsEvent) {
-        // Never allow a hand swap while the off-hand slot is locked. Otherwise
-        // a valid main-hand item can move into the locked slot and be lost on capture.
-        if (locked(40) || isBarrier(event.mainHandItem) || isBarrier(event.offHandItem)) {
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onAttack(event: EntityDamageByEntityEvent) {
+        val player = event.damager as? Player ?: return
+        if (!ready(player, listOf(player.inventory.heldItemSlot))) event.isCancelled = true
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onShoot(event: EntityShootBowEvent) {
+        val player = event.entity as? Player ?: return
+        if (!eligible(player)) { event.isCancelled = true; return }
+        // Paper draws ammunition (or clears charged crossbow projectiles) BEFORE
+        // EntityShootBowEvent. A normal pre-operation ready() check is too late.
+        captureOnly(exclude = player.uniqueId)
+        val before = InventorySync.copy(shared)
+        val observed = snapshot(player)
+        val conflicts = state.capture(mapOf(player.uniqueId to observed))
+        preserveOverflow()
+        val hand = handSlot(player, event.hand)
+        if (conflicts > 0 || observed[hand] != shared[hand]) {
             event.isCancelled = true
-            Bukkit.getScheduler().runTask(this, Runnable { if (event.player.isOnline) apply(event.player) })
-        } else captureNextTick(event.player)
+            // Paper does not refund drawn arrows on cancellation. Refund ONLY a
+            // debit actually accepted by the shared state, never a rejected stale one.
+            val ammo = event.consumable
+            if (ammo != null) {
+                for (slot in 0 until TOTAL_SLOTS) {
+                    val original = before[slot] ?: continue
+                    val current = shared[slot]
+                    if (original.isSimilar(ammo) && (current == null || original.isSimilar(current)) &&
+                        original.amount - (current?.amount ?: 0) >= ammo.amount) {
+                        val remaining = state.insert(ammo)
+                        if (remaining != null) player.world.dropItemNaturally(player.location, remaining)
+                        break
+                    }
+                }
+            }
+        }
+        syncNextTick()
     }
-    @EventHandler fun onItemSpawn(event: ItemSpawnEvent) { if (isBarrier(event.entity.itemStack)) event.isCancelled = true }
 
-    @EventHandler fun onDeath(event: PlayerDeathEvent) {
-        event.keepInventory = true
-        event.drops.clear()
-        val player = event.entity
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onSwap(event: PlayerSwapHandItemsEvent) {
+        if (locked(40) || locked(event.player.inventory.heldItemSlot) ||
+            isBarrier(event.mainHandItem) || isBarrier(event.offHandItem) || !ready(event.player)) {
+            event.isCancelled = true
+            syncNextTick()
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onItemSpawn(event: ItemSpawnEvent) { if (isBarrier(event.entity.itemStack)) event.isCancelled = true }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun onSlotChanged(event: PlayerInventorySlotChangeEvent) {
+        // Only a signal: getSlot() conversion depends on the open container on some Paper versions.
+        if (!synchronizing) syncNextTick()
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun onDeath(event: PlayerDeathEvent) {
+        val extraDrops = event.drops.map { it.clone() }.toMutableList()
+        // Preserve drops added by other plugins, subtracting vanilla copies of the
+        // dying player's inventory (we replace those with one canonical party copy).
+        val owned = snapshot(event.entity).filterNotNull().toMutableList()
+        InventorySync.clean(event.entity.itemOnCursor)?.let(owned::add)
+        val crafting = event.entity.openInventory.topInventory
+        if (crafting.type == InventoryType.CRAFTING || crafting.type == InventoryType.WORKBENCH) {
+            for (slot in 1 until crafting.size) InventorySync.clean(crafting.getItem(slot))?.let(owned::add)
+        }
+        for (item in owned) {
+            var remaining = item.amount
+            val iterator = extraDrops.iterator()
+            while (iterator.hasNext() && remaining > 0) {
+                val drop = iterator.next()
+                if (!drop.isSimilar(item)) continue
+                val count = minOf(remaining, drop.amount)
+                remaining -= count
+                if (count == drop.amount) iterator.remove() else drop.amount -= count
+            }
+        }
+        captureOnly(include = event.entity)
+        // Shared inventory drops once for the party; keepInventory remains true only to
+        // stop vanilla from also clearing/duplicating the individual player's inventory.
+        val drops = extraDrops.filterNot(::isBarrier).toMutableList()
         for (slot in 0 until TOTAL_SLOTS) {
-            val item = getPlayerSlot(player, slot)
-            if (unlocked[slot] && item != null && !item.type.isAir && !isBarrier(item)) event.drops.add(item.clone())
+            if (unlocked[slot]) shared[slot]?.takeUnless(::isBarrier)?.let { drops.add(it.clone()) }
             if (unlocked[slot]) shared[slot] = null
         }
-        player.inventory.clear()
-        player.inventory.armorContents = emptyArray()
-        player.inventory.setItemInOffHand(null)
-        Bukkit.getScheduler().runTask(this, Runnable {
-            Bukkit.getOnlinePlayers().forEach(::apply)
-            saveInventory()
-        })
+        // Cursors and personal crafting grids own items removed from shared slots. Drain
+        // them once as part of party death so a later close cannot resurrect those items.
+        for (player in Bukkit.getOnlinePlayers()) drainTransient(player, drops)
+        event.drops.clear()
+        event.drops.addAll(drops.filterNot { it.containsEnchantment(Enchantment.VANISHING_CURSE) })
+        event.keepInventory = true
+        event.itemsToKeep.clear()
+        dead.add(event.entity.uniqueId)
+        for (player in Bukkit.getOnlinePlayers()) {
+            apply(player) // Immediately invalidate survivors AND the corpse's old snapshot.
+        }
+        state.forget(event.entity.uniqueId)
+        saveInventory()
+    }
+
+    private fun drainTransient(player: Player, into: MutableList<ItemStack>?) {
+        InventorySync.clean(player.itemOnCursor)?.takeUnless(::isBarrier)?.let { into?.add(it) }
+        player.setItemOnCursor(null)
+        val top = player.openInventory.topInventory
+        if (top.type == InventoryType.CRAFTING || top.type == InventoryType.WORKBENCH) {
+            // Slot 0 is a recipe preview, not a separately owned stack.
+            for (slot in 1 until top.size) {
+                InventorySync.clean(top.getItem(slot))?.takeUnless(::isBarrier)?.let { into?.add(it) }
+                top.setItem(slot, null)
+            }
+            top.setItem(0, null)
+        }
     }
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
         if (!command.name.equals("invcaptive", true)) return false
         resetState()
-        Bukkit.getOnlinePlayers().forEach(::apply)
+        Bukkit.getOnlinePlayers().forEach { drainTransient(it, null); apply(it) }
         saveInventory()
-        sender.sendMessage("${ChatColor.GREEN}Inventory locks reset.")
+        sender.sendMessage(Component.text("Inventory locks reset.", NamedTextColor.GREEN))
         return true
     }
 }
