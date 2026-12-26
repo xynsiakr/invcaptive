@@ -12,6 +12,7 @@ import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.NamespacedKey
 import org.bukkit.Sound
+import org.bukkit.attribute.Attribute
 import org.bukkit.command.Command
 import org.bukkit.command.CommandSender
 import org.bukkit.configuration.file.YamlConfiguration
@@ -57,11 +58,21 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
     private var synchronizing = false
     private var syncQueued = false
     private var lastConflictWarning = 0L
+    private var healthSyncEnabled = false
+    private var hungerSyncEnabled = false
+    private var sharedHealth: Double? = null
+    private var sharedFoodLevel: Int? = null
+    private var sharedSaturation: Float? = null
+    private var sharedExhaustion: Float? = null
+    private val healthBaselines = mutableMapOf<UUID, Double>()
+    private data class HungerSnapshot(val foodLevel: Int, val saturation: Float, val exhaustion: Float)
+    private val hungerBaselines = mutableMapOf<UUID, HungerSnapshot>()
 
     override fun onEnable() {
         dataFolder.mkdirs()
         lockKey = NamespacedKey(this, "locked_slot")
         loadSeed()
+        loadSyncSettings()
         buildReleaseMap()
         loadInventory()
         stateLoaded = true
@@ -85,6 +96,23 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         if (config.contains("seed")) { seed = config.getLong("seed"); return }
         seed = Random().nextLong()
         config["seed"] = seed
+        config.save(file)
+    }
+
+    private fun loadSyncSettings() {
+        val file = File(dataFolder, "config.yml")
+        val config = YamlConfiguration()
+        if (file.exists()) config.load(file)
+        healthSyncEnabled = config.getBoolean("sync.health", false)
+        hungerSyncEnabled = config.getBoolean("sync.hunger", false)
+    }
+
+    private fun saveSyncSettings() {
+        val file = File(dataFolder, "config.yml")
+        val config = YamlConfiguration()
+        if (file.exists()) config.load(file)
+        config["sync.health"] = healthSyncEnabled
+        config["sync.hunger"] = hungerSyncEnabled
         config.save(file)
     }
 
@@ -174,6 +202,80 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         item.itemMeta.persistentDataContainer.has(lockKey, PersistentDataType.BYTE)
     private fun locked(slot: Int): Boolean = slot in 0 until TOTAL_SLOTS && !unlocked[slot]
     private fun eligible(player: Player): Boolean = player.isOnline && !player.isDead && player.uniqueId !in dead
+    private fun maxHealth(player: Player): Double =
+        player.getAttribute(Attribute.MAX_HEALTH)?.value?.coerceAtLeast(1.0) ?: 20.0
+
+    private fun clearHealthState() {
+        sharedHealth = null
+        healthBaselines.clear()
+    }
+
+    private fun clearHungerState() {
+        sharedFoodLevel = null
+        sharedSaturation = null
+        sharedExhaustion = null
+        hungerBaselines.clear()
+    }
+
+    /** Merge per-player deltas, then apply one canonical state to every online replica. */
+    private fun synchronizeVitals() {
+        val players = Bukkit.getOnlinePlayers().filter(::eligible)
+        if (healthSyncEnabled) {
+            if (players.isEmpty()) clearHealthState()
+            else {
+                if (sharedHealth == null) sharedHealth = players.minOf { it.health.coerceIn(0.0, maxHealth(it)) }
+                var delta = 0.0
+                for (player in players) {
+                    val current = player.health.coerceIn(0.0, maxHealth(player))
+                    val previous = healthBaselines[player.uniqueId]
+                    if (previous != null) delta += current - previous
+                    healthBaselines[player.uniqueId] = current
+                }
+                val cap = players.minOf { maxHealth(it) }
+                sharedHealth = (sharedHealth!! + delta).coerceIn(0.0, cap)
+                val target = sharedHealth!!
+                for (player in players) {
+                    val applied = target.coerceAtMost(maxHealth(player))
+                    if (kotlin.math.abs(player.health - applied) > 0.0001) player.health = applied
+                    healthBaselines[player.uniqueId] = applied
+                }
+            }
+        } else clearHealthState()
+
+        if (hungerSyncEnabled) {
+            if (players.isEmpty()) clearHungerState()
+            else {
+                if (sharedFoodLevel == null) sharedFoodLevel = players.minOf { it.foodLevel }
+                if (sharedSaturation == null) sharedSaturation = players.minOf { it.saturation }
+                if (sharedExhaustion == null) sharedExhaustion = players.minOf { it.exhaustion }
+                var foodDelta = 0
+                var saturationDelta = 0f
+                var exhaustionDelta = 0f
+                for (player in players) {
+                    val current = HungerSnapshot(player.foodLevel, player.saturation, player.exhaustion)
+                    val previous = hungerBaselines[player.uniqueId]
+                    if (previous != null) {
+                        foodDelta += current.foodLevel - previous.foodLevel
+                        saturationDelta += current.saturation - previous.saturation
+                        exhaustionDelta += current.exhaustion - previous.exhaustion
+                    }
+                    hungerBaselines[player.uniqueId] = current
+                }
+                sharedFoodLevel = (sharedFoodLevel!! + foodDelta).coerceIn(0, 20)
+                sharedSaturation = (sharedSaturation!! + saturationDelta).coerceIn(0f, sharedFoodLevel!!.toFloat())
+                sharedExhaustion = (sharedExhaustion!! + exhaustionDelta).coerceIn(0f, 4f)
+                val food = sharedFoodLevel!!
+                val saturation = sharedSaturation!!
+                val exhaustion = sharedExhaustion!!
+                for (player in players) {
+                    player.foodLevel = food
+                    player.saturation = saturation.coerceAtMost(food.toFloat())
+                    player.exhaustion = exhaustion
+                    hungerBaselines[player.uniqueId] = HungerSnapshot(player.foodLevel, player.saturation, player.exhaustion)
+                }
+            }
+        } else clearHungerState()
+    }
     private fun snapshot(player: Player): Array<ItemStack?> = Array(TOTAL_SLOTS) { InventorySync.clean(player.inventory.getItem(it)) }
 
     /** Write only changed slots: rewriting the active hand each tick interrupts eating/bows. */
@@ -213,6 +315,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         synchronizing = true
         try {
             captureOnly()
+            synchronizeVitals()
             val pending = discoveries.toMap()
             discoveries.clear()
             for ((material, playerName) in pending) {
@@ -254,6 +357,8 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler fun onJoin(event: PlayerJoinEvent) {
         // New inventories have no baseline and are never imported into the party.
+        healthBaselines.remove(event.player.uniqueId)
+        hungerBaselines.remove(event.player.uniqueId)
         synchronize()
         dead.remove(event.player.uniqueId)
         apply(event.player)
@@ -271,6 +376,8 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         captureOnly(include = event.player.takeUnless { it.uniqueId in dead })
         synchronize()
         state.forget(event.player.uniqueId)
+        healthBaselines.remove(event.player.uniqueId)
+        hungerBaselines.remove(event.player.uniqueId)
         dead.remove(event.player.uniqueId)
         saveInventory()
     }
@@ -493,8 +600,45 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         }
     }
 
+    private fun requestedState(current: Boolean, args: Array<out String>): Boolean? = when (args.firstOrNull()?.lowercase()) {
+        null, "toggle" -> !current
+        "on", "true", "enable", "enabled" -> true
+        "off", "false", "disable", "disabled" -> false
+        else -> null
+    }
+
+    private fun sendToggleUsage(sender: CommandSender, label: String) {
+        sender.sendMessage(Component.text("Usage: /$label [on|off|toggle]", NamedTextColor.YELLOW))
+    }
+
+    private fun setHealthSync(sender: CommandSender, args: Array<out String>): Boolean {
+        val next = requestedState(healthSyncEnabled, args)
+        if (next == null) { sendToggleUsage(sender, "invcaptive-health"); return true }
+        healthSyncEnabled = next
+        clearHealthState()
+        saveSyncSettings()
+        if (next) synchronize()
+        sender.sendMessage(Component.text("Health synchronization ${if (next) "enabled" else "disabled"}.", NamedTextColor.GREEN))
+        return true
+    }
+
+    private fun setHungerSync(sender: CommandSender, args: Array<out String>): Boolean {
+        val next = requestedState(hungerSyncEnabled, args)
+        if (next == null) { sendToggleUsage(sender, "invcaptive-hunger"); return true }
+        hungerSyncEnabled = next
+        clearHungerState()
+        saveSyncSettings()
+        if (next) synchronize()
+        sender.sendMessage(Component.text("Hunger synchronization ${if (next) "enabled" else "disabled"}.", NamedTextColor.GREEN))
+        return true
+    }
+
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
-        if (!command.name.equals("invcaptive", true)) return false
+        when {
+            command.name.equals("invcaptive-health", true) -> return setHealthSync(sender, args)
+            command.name.equals("invcaptive-hunger", true) -> return setHungerSync(sender, args)
+            !command.name.equals("invcaptive", true) -> return false
+        }
         resetState()
         Bukkit.getOnlinePlayers().forEach { drainTransient(it, null); apply(it) }
         saveInventory()

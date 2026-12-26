@@ -9,6 +9,14 @@ commands:
     description: Reset the captive inventory.
     usage: /invcaptive
     permission: invcaptive.command
+  invcaptive-health:
+    description: Toggle shared health synchronization.
+    usage: /invcaptive-health [on|off|toggle]
+    permission: invcaptive.command
+  invcaptive-hunger:
+    description: Toggle shared hunger synchronization.
+    usage: /invcaptive-hunger [on|off|toggle]
+    permission: invcaptive.command
 
 permissions:
   invcaptive.command:
